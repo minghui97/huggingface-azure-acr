@@ -1,0 +1,51 @@
+name: Deploy the verified GPT-2 image
+on:
+  workflow_dispatch:
+    inputs:
+      digest:
+        description: OCI digest verified by the staging build
+        required: true
+      group:
+        description: Disposable resource group
+        required: true
+      app:
+        description: Preconfigured internal Container App
+        required: true
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZ_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZ_TENANT_ID }}
+          subscription-id: ${{ secrets.AZ_SUBSCRIPTION_ID }}
+      - name: Deploy by digest and wait for the new revision
+        env:
+          DIGEST: ${{ inputs.digest }}
+          GROUP: ${{ inputs.group }}
+          APP: ${{ inputs.app }}
+        run: |
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          image="ghcr.io/${GITHUB_REPOSITORY,,}@$DIGEST"
+          args=(-n "$APP" -g "$GROUP")
+          show_app() { az containerapp show "${args[@]}" --query properties -o json; }
+          show_app | jq -e '.configuration.ingress | .external == false and .targetPort == 8000'
+          az containerapp update "${args[@]}" --image "$image" --cpu 2 --memory 4Gi --min-replicas 1 --max-replicas 1 -o none
+          for i in {1..36}; do
+            if show_app | jq -e --arg image "$image" '
+              select(.latestRevisionName == .latestReadyRevisionName and .latestReadyRevisionName != null)
+              | {revision: .latestReadyRevisionName, image: .template.containers[0].image,
+                 cpu: .template.containers[0].resources.cpu, memory: .template.containers[0].resources.memory,
+                 port: .configuration.ingress.targetPort, public: .configuration.ingress.external}
+              | select(.image == $image and .cpu == 2 and .memory == "4Gi" and .port == 8000 and .public == false)'; then
+              exit 0
+            fi
+            sleep 8
+          done
+          exit 1

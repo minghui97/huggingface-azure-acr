@@ -1,14 +1,9 @@
 name: Stage a GPT-2 container for Azure
 on:
   workflow_dispatch:
-    inputs:
-      deploy:
-        description: Update the preconfigured internal staging app
-        type: boolean
-        required: true
-        default: false
   push:
     branches: [main]
+    paths: ['webapp/**', 'Dockerfile', 'requirements.txt', 'check.py', '.github/workflows/main.yml']
 permissions:
   contents: read
 jobs:
@@ -19,8 +14,6 @@ jobs:
     permissions:
       contents: read
       packages: write
-    outputs:
-      image: ${{ steps.push.outputs.image }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -59,28 +52,3 @@ jobs:
           digest="$repo@$remote"
           echo "image=$digest" >> "$GITHUB_OUTPUT"
           echo "$digest" >> "$GITHUB_STEP_SUMMARY"
-  deploy:
-    if: github.event_name == 'workflow_dispatch' && inputs.deploy
-    needs: build
-    environment: staging
-    runs-on: ubuntu-latest
-    permissions:
-      id-token: write
-      contents: read
-    steps:
-      - uses: azure/login@v2
-        with:
-          client-id: ${{ vars.CLIENT_ID }}
-          tenant-id: ${{ vars.TENANT_ID }}
-          subscription-id: ${{ vars.SUBSCRIPTION_ID }}
-      - name: Use preconfigured pull access and internal ingress
-        env:
-          APP: ${{ vars.APP }}
-          GROUP: ${{ vars.GROUP }}
-          IMAGE: ${{ needs.build.outputs.image }}
-        run: |
-          args=(-n "$APP" -g "$GROUP")
-          state=$(az containerapp show "${args[@]}" --query properties.configuration.ingress -o json)
-          jq -e '.external == false and .targetPort == 8000' <<< "$state"
-          az containerapp update "${args[@]}" --image "$IMAGE" --cpu 2 --memory 4Gi -o none
-          az containerapp show "${args[@]}" --query properties -o json | jq -e --arg img "$IMAGE" '.template.containers[0].image == $img and .latestRevisionName == .latestReadyRevisionName and .latestReadyRevisionName != null'
