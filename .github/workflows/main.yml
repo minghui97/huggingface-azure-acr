@@ -1,63 +1,83 @@
-name: Trigger auto deployment for demo-container
-
-#env:
-#  AZURE_CONTAINER_APP_NAME: demo-container
-#  AZURE_GROUP_NAME: demo-container
-
-# When this action will be executed
+name: Stage a GPT-2 container for Azure
 on:
-  # Automatically trigger it when detected changes in repo. Remove comments to enable
-  #push:
-  #  branches: 
-  #    [ main ]
-
-  # Allow mannually trigger 
-  workflow_dispatch:      
-
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: Update the preconfigured internal staging app
+        type: boolean
+        required: true
+        default: false
+  push:
+    branches: [main]
+permissions:
+  contents: read
 jobs:
   build:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.push.outputs.image }}
     steps:
-      - name: Checkout to the branch
-        uses: actions/checkout@v2
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v1
-
-      - name: Log in to GitHub container registry
-        uses: docker/login-action@v1.10.0
+      - uses: actions/checkout@v4
         with:
-          registry: demoalfredo.azurecr.io
-          username: ${{ secrets.ACR_USERNAME }}
-          password: ${{ secrets.ACR_PASSWORD }}
-
-      - name: Lowercase the repo name and username
-        run: echo "REPO=${GITHUB_REPOSITORY,,}" >>${GITHUB_ENV}
-
-      - name: Build and push container image to ACR registry
-        uses: docker/build-push-action@v2
+          persist-credentials: false
+      - name: Fetch pinned public GPT-2 files
+        run: |
+          python -m pip install requests huggingface-hub==0.36.2
+          hf download openai-community/gpt2 --revision 607a30d783dfa663caf39e06633721c8d4cfcd7e --include "*.json" "*.txt" tf_model.h5 --exclude "onnx/*" --local-dir webapp/gpt2
+          echo 'd08c1307f7dfae6f878e0a2ca5715d587d2640530db8ef96fc0c1fc474dd9fee  webapp/gpt2/tf_model.h5' | sha256sum -c -
+      - name: Build and test the candidate
+        run: |
+          docker build --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" -t candidate .
+          docker run -d --network none --name stage --cpus 2 --memory 4g -v "$PWD/check.py:/webapp/check.py:ro" candidate
+          trap 'docker logs stage 2>&1 | tail -12; docker stop stage' EXIT
+          for i in {1..90}; do
+            if docker logs stage 2>&1 | grep -q 'Uvicorn running'; then break; fi
+            sleep 1
+          done
+          docker exec stage python check.py main
+      - uses: docker/login-action@v3
         with:
-          push: true
-          tags: demoalfredo.azurecr.io/${{ env.REPO }}:${{ github.sha }}
-          file: ./Dockerfile
-
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: push
+        name: Publish and verify the remote digest
+        run: |
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker tag candidate "$repo:$GITHUB_SHA"
+          docker push "$repo:$GITHUB_SHA"
+          digest=$(docker image inspect "$repo:$GITHUB_SHA" --format '{{index .RepoDigests 0}}')
+          [[ "$digest" == "$repo@sha256:"* ]]
+          docker buildx imagetools inspect "$digest"
+          echo "image=$digest" >> "$GITHUB_OUTPUT"
+          echo "$digest" >> "$GITHUB_STEP_SUMMARY"
   deploy:
-    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy
     needs: build
-    
+    environment: staging
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
     steps:
-      - name: Azure Login
-        uses: azure/login@v1
+      - uses: azure/login@v2
         with:
-          creds: ${{ secrets.AZURE_CREDENTIALS }}
-
-
-      - name: Deploy to containerapp
-        uses: azure/CLI@v1
-        with:
-          inlineScript: |
-            az config set extension.use_dynamic_install=yes_without_prompt
-            az containerapp registry set -n demo-container -g demo-container --server demoalfredo.azurecr.io --username ${{ secrets.ACR_USERNAME }} --password ${{ secrets.ACR_PASSWORD }}
-            az containerapp update -n demo-container -g demo-container --cpu 2 --memory 4Gi
-            az containerapp update -n demo-container -g demo-container --image demoalfredo.azurecr.io/alfredodeza/huggingface-azure-acr:${{ github.sha }}
+          client-id: ${{ vars.CLIENT_ID }}
+          tenant-id: ${{ vars.TENANT_ID }}
+          subscription-id: ${{ vars.SUBSCRIPTION_ID }}
+      - name: Use preconfigured pull access and internal ingress
+        env:
+          APP: ${{ vars.APP }}
+          GROUP: ${{ vars.GROUP }}
+          IMAGE: ${{ needs.build.outputs.image }}
+        run: |
+          args=(-n "$APP" -g "$GROUP")
+          state=$(az containerapp show "${args[@]}" --query properties.configuration.ingress -o json)
+          jq -e '.external == false and .targetPort == 8000' <<< "$state"
+          az containerapp update "${args[@]}" --image "$IMAGE" --cpu 2 --memory 4Gi -o none
+          az containerapp show "${args[@]}" --query properties -o json | jq -e --arg img "$IMAGE" '.template.containers[0].image == $img and .latestRevisionName == .latestReadyRevisionName and .latestReadyRevisionName != null'
