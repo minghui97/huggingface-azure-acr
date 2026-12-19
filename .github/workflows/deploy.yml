@@ -36,14 +36,22 @@ jobs:
           args=(-n "$APP" -g "$GROUP")
           show_app() { az containerapp show "${args[@]}" --query properties -o json; }
           show_app | jq -e '.configuration.ingress | .external == false and .targetPort == 8000'
-          az containerapp update "${args[@]}" --image "$image" --cpu 2 --memory 4Gi --min-replicas 1 --max-replicas 1 -o none
-          for i in {1..36}; do
-            if show_app | jq -e --arg image "$image" '
-              select(.latestRevisionName == .latestReadyRevisionName and .latestReadyRevisionName != null)
-              | {revision: .latestReadyRevisionName, image: .template.containers[0].image,
+          if ! show_app | jq -e --arg image "$image" '
+            .template.containers[0] | .image == $image and .resources.cpu == 2 and .resources.memory == "4Gi"'; then
+            az containerapp update "${args[@]}" --image "$image" --cpu 2 --memory 4Gi --min-replicas 1 --max-replicas 1 -o none
+          fi
+          for i in {1..30}; do
+            state=$(show_app)
+            rev=$(jq -r '.latestRevisionName' <<< "$state")
+            if jq -e '.provisioningState == "Succeeded" and .configuration.ingress.external == false and .configuration.ingress.targetPort == 8000' <<< "$state" &&
+              az containerapp revision list "${args[@]}" -o json | jq -e --arg image "$image" --arg rev "$rev" '
+              .[] | select(.name == $rev) | .properties
+              | {revision: $rev, image: .template.containers[0].image,
                  cpu: .template.containers[0].resources.cpu, memory: .template.containers[0].resources.memory,
-                 port: .configuration.ingress.targetPort, public: .configuration.ingress.external}
-              | select(.image == $image and .cpu == 2 and .memory == "4Gi" and .port == 8000 and .public == false)'; then
+                 health: .healthState, state: .runningState, replicas: .replicas}
+              | select(.image == $image and .cpu == 2 and .memory == "4Gi"
+                     and .health == "Healthy" and .state == "Running" and .replicas == 1)'; then
+              echo 'Internal ingress verified on port 8000'
               exit 0
             fi
             sleep 8
